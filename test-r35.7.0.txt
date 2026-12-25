@@ -1,0 +1,16 @@
+wipe option 0, DEP 1, GPU min 768000000
+control, fill disabled: wrong 67100 in 39 pairs, gap 2.7 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer (disabled)
+images: wrong 0 in 0 pairs, gap 24.0 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 1056 before an image, 0 before a buffer
+images, two command buffers: wrong 0 in 0 pairs, gap 28.9 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 528 before an image, 0 before a buffer
+images, attachment layouts: wrong 0 in 0 pairs, gap 23.8 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer
+images, driver wipe on: wrong 0 in 0 pairs, gap 129.6 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 528 before an image, 0 before a buffer
+images with D32S8: wrong 0 in 0 pairs, gap 23.9 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 528 before an image, 0 before a buffer
+same-format images: wrong 0 in 0 pairs, gap 23.9 us | aliasfix: risky images 24, risky buffers 0 (peak), fills: 48 before an image, 0 before a buffer
+image then buffer: wrong 0 in 0 pairs, gap -1.0 us | aliasfix: risky images 12, risky buffers 1 (peak), fills: 0 before an image, 144 before a buffer
+buffer then image: wrong 0 in 0 pairs, gap 24.8 us | aliasfix: risky images 12, risky buffers 1 (peak), fills: 72 before an image, 144 before a buffer
+images, fresh start 1: wrong 0 in 0 pairs, gap 23.8 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer
+images, fresh start 2: wrong 0 in 0 pairs, gap 23.9 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer
+images, fresh start 3: wrong 0 in 0 pairs, gap 24.0 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer
+images, fresh start 4: wrong 0 in 0 pairs, gap 24.0 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer
+images, fresh start 5: wrong 0 in 0 pairs, gap 23.9 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer
+images, fresh start 6: wrong 0 in 0 pairs, gap 23.8 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer
