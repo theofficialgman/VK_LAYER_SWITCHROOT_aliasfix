@@ -23,10 +23,15 @@
  *
  * It also repairs the physical device list of a device group, which Vulkan loaders before 1.3.277 can pass on wrongly when a layer is active.
  *
- * Environment: ALIASFIX_BUFFERS=0 ignore buffers; ALIASFIX_KB=n fill size (256); ALIASFIX_STATS=1 print counts at device destruction;
+ * It also makes multisample resolves at the end of a render pass (or dynamic rendering) use the format of the views. The driver draws in that
+ * format but resolves in the images' own formats, so colours come out wrong when they differ (sRGB view of a UNORM image, for example). Where
+ * such a resolve can happen, the layer gives the driver a view of a second image, which has the view's format and shares the memory.
+ *
+ * Environment: ALIASFIX_BUFFERS=0 ignore buffers; ALIASFIX_RESOLVE=0 leave resolves alone; ALIASFIX_KB=n fill size (256); ALIASFIX_STATS=1 print counts at device destruction;
  *              ALIASFIX_DISABLE_FILL=1 detect but do not fill; ALIASFIX_ANY=1 also run on other GPUs (for testing).
  *
- * Not covered: sparse memory; one allocation imported twice; memory reused by a buffer after only a render pass dependency (no barrier)
+ * Not covered by the resolve fix: swapchain images, images with external memory or a DRM modifier, sparse images.
+ * Not covered by the fills: sparse memory; one allocation imported twice; memory reused by a buffer after only a render pass dependency (no barrier)
  * and then used by a shader; overlaps created after the command buffer using them was recorded. */
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
@@ -40,6 +45,7 @@
 #include <vector>
 #include <cerrno>
 #include <map>
+#include <memory>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -57,7 +63,11 @@ typedef std::lock_guard<std::mutex> Lock;
   K(CmdCopyBufferToImage2) X(CmdCopyImageToBuffer) K(CmdCopyImageToBuffer2) X(CmdResolveImage) K(CmdResolveImage2) X(CmdClearColorImage) \
   X(CmdClearDepthStencilImage) X(CmdFillBuffer) X(CmdUpdateBuffer) X(CmdCopyQueryPoolResults) X(CmdExecuteCommands)
 
-struct Img { VkFormat fmt; VkSampleCountFlagBits samples; bool linear, track, risk; VkDeviceMemory mem; VkDeviceSize lo, hi; };
+/* How to make a second image like this one in another format; only kept for images that may have colour attachment views of other formats. */
+struct Like { VkImageCreateInfo ci; bool list; std::vector<VkFormat> fmts; std::vector<uint32_t> fam; std::map<VkFormat, VkImage> twins; };
+struct Img { VkFormat fmt; VkSampleCountFlagBits samples; bool linear, track, risk; VkDeviceMemory mem; VkDeviceSize lo, hi; std::unique_ptr<Like> like; };
+/* ci: only for views whose format differs from the image's. twin: the same view of the second image, made at the first resolve. */
+struct View { VkImage img; std::unique_ptr<VkImageViewCreateInfo> ci; VkImageUsageFlags usage; VkImageView twin; bool tried; };
 struct Buf { VkDeviceSize size; bool risk; VkDeviceMemory mem; VkDeviceSize lo, hi; };
 struct Mem { std::vector<VkImage> imgs; std::vector<VkBuffer> bufs; };
 struct Fb { std::vector<VkImageView> views; };
@@ -74,18 +84,18 @@ struct Dev {
   int nvmap = -1; /* /dev/nvmap, only open if the device can import fds */
   std::mutex mu; /* protects everything below except the atomics */
   std::unordered_map<VkImage, Img> imgs; std::unordered_map<VkBuffer, Buf> bufs; std::unordered_map<VkDeviceMemory, Mem> mems;
-  std::unordered_map<VkImageView, VkImage> views; std::unordered_map<VkRenderPass, std::vector<uint32_t>> passes;
+  std::unordered_map<VkImageView, View> views; std::unordered_map<VkRenderPass, std::vector<uint32_t>> passes;
   std::unordered_map<VkFramebuffer, Fb> fbs; std::unordered_map<VkCommandBuffer, Cmd> cmds;
   VkBuffer fill = VK_NULL_HANDLE; VkDeviceMemory fillMem = VK_NULL_HANDLE;
-  std::atomic<int> riskImg{0}, riskBuf{0}; std::atomic<bool> haveCmds{false};
-  std::atomic<long> nImg{0}, nBuf{0}; long peakImg = 0, peakBuf = 0;
+  std::atomic<int> riskImg{0}, riskBuf{0}, nOther{0}; /* nOther: views with ci */ std::atomic<bool> haveCmds{false};
+  std::atomic<long> nImg{0}, nBuf{0}; long peakImg = 0, peakBuf = 0, nTwin = 0;
 };
 struct Inst { void *key; VkInstance h; PFN_vkGetInstanceProcAddr gipa; };
 static std::mutex gMu; static std::vector<Inst> insts;
 static std::atomic<Dev *> devs[16];
 static bool envOn(const char *n, bool def) { const char *e = getenv(n); return e && *e ? *e != '0' : def; }
 static const bool optBuf = envOn("ALIASFIX_BUFFERS", true), optStats = envOn("ALIASFIX_STATS", false), optAny = envOn("ALIASFIX_ANY", false),
-                  optNoFill = envOn("ALIASFIX_DISABLE_FILL", false), optWipe = envOn("ALIASFIX_WIPE", false);
+                  optNoFill = envOn("ALIASFIX_DISABLE_FILL", false), optWipe = envOn("ALIASFIX_WIPE", false), optResolve = envOn("ALIASFIX_RESOLVE", true);
 #define WIPE_ENV "__GL_0xbc1a2e"
 static VkDeviceSize fillSize() { const char *e = getenv("ALIASFIX_KB"); long k = e ? atol(e) : 0; return (VkDeviceSize)(k > 0 ? k : 256) << 10; }
 static const VkDeviceSize optSize = fillSize();
@@ -173,15 +183,75 @@ static void beginPass(Dev *d, VkCommandBuffer c, const VkRenderPassBeginInfo *bi
       for (uint32_t a : rp->second) {
         VkImageView v = im && im->attachmentCount ? (a < im->attachmentCount ? im->pAttachments[a] : VK_NULL_HANDLE) : fb != d->fbs.end() && a < fb->second.views.size() ? fb->second.views[a] : VK_NULL_HANDLE;
         auto vi = d->views.find(v); if (vi == d->views.end()) continue;
-        auto ii = d->imgs.find(vi->second); if (ii != d->imgs.end() && ii->second.risk) { hit = true; break; } } } }
+        auto ii = d->imgs.find(vi->second.img); if (ii != d->imgs.end() && ii->second.risk) { hit = true; break; } } } }
   if (hit) toImage(d, c);
 }
+
+/* ---- resolves through views of another format ---- */
+static std::unique_ptr<Like> likeOf(const VkImageCreateInfo *ci) {
+  if (!optResolve || !(ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) || !(ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || ci->tiling != VK_IMAGE_TILING_OPTIMAL) return nullptr;
+  if (ci->flags & (VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_PROTECTED_BIT)) return nullptr;
+  std::unique_ptr<Like> l(new Like()); l->ci = *ci; l->ci.pNext = nullptr;
+  for (auto *b = (const VkBaseInStructure *)ci->pNext; b; b = b->pNext) {
+    if (b->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) return nullptr;
+    auto *f = (const VkImageFormatListCreateInfo *)b; l->list = true; l->fmts.assign(f->pViewFormats, f->pViewFormats + f->viewFormatCount); }
+  if (ci->sharingMode == VK_SHARING_MODE_CONCURRENT) l->fam.assign(ci->pQueueFamilyIndices, ci->pQueueFamilyIndices + ci->queueFamilyIndexCount);
+  l->ci.pQueueFamilyIndices = l->fam.data(); return l; }
+/* The image of format f on i's memory, or null if the driver would lay it out differently. Called with mu held, like the next two. */
+static VkImage twinImage(Dev *d, VkImage h, Img &i, VkFormat f) {
+  Like &l = *i.like; auto it = l.twins.find(f); if (it != l.twins.end()) return it->second;
+  VkImage &t = l.twins[f]; t = VK_NULL_HANDLE; if (!i.mem) { l.twins.erase(f); return VK_NULL_HANDLE; }
+  VkImageCreateInfo ci = l.ci; ci.format = f; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  VkImageFormatListCreateInfo fl = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, (uint32_t)l.fmts.size(), l.fmts.data()}; if (l.list) ci.pNext = &fl;
+  VkImage n; if (d->CreateImage(d->h, &ci, nullptr, &n)) return VK_NULL_HANDLE;
+  VkMemoryRequirements a, b; d->GetImageMemoryRequirements(d->h, h, &a); d->GetImageMemoryRequirements(d->h, n, &b);
+  if (a.size != b.size || a.alignment != b.alignment || a.memoryTypeBits != b.memoryTypeBits || d->BindImageMemory(d->h, n, i.mem, i.lo)) { d->DestroyImage(d->h, n, nullptr); return VK_NULL_HANDLE; }
+  d->nTwin++; return t = n; }
+static VkImageView twinView(Dev *d, VkImageView v) {
+  auto it = d->views.find(v); if (it == d->views.end() || !it->second.ci) return v;
+  View &w = it->second; if (w.tried) return w.twin ? w.twin : v;
+  auto im = d->imgs.find(w.img); if (im == d->imgs.end() || !im->second.like) return v;
+  w.tried = true; VkImageViewCreateInfo ci = *w.ci; ci.image = twinImage(d, w.img, im->second, ci.format); if (!ci.image) return v;
+  VkImageViewUsageCreateInfo u = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, w.usage}; if (w.usage) ci.pNext = &u;
+  if (d->CreateImageView(d->h, &ci, nullptr, &w.twin)) w.twin = VK_NULL_HANDLE;
+  return w.twin ? w.twin : v; }
+/* Attachments of a framebuffer. Only a mix of multisampled and single-sample images can resolve. True if a view was replaced. */
+static bool twinViews(Dev *d, uint32_t n, const VkImageView *v, std::vector<VkImageView> &o) {
+  if (!n || !d->nOther.load(std::memory_order_acquire)) return false;
+  Lock l(d->mu); bool one = false, many = false, other = false, hit = false;
+  for (uint32_t k = 0; k < n; k++) { auto it = d->views.find(v[k]); if (it == d->views.end()) { one = true; continue; } /* a swapchain image */
+    other |= !!it->second.ci; auto im = d->imgs.find(it->second.img); if (im == d->imgs.end() || im->second.samples == VK_SAMPLE_COUNT_1_BIT) one = true; else many = true; }
+  if (!one || !many || !other) return false;
+  o.assign(v, v + n); for (auto &x : o) { VkImageView t = twinView(d, x); hit |= t != x; x = t; }
+  return hit; }
+/* The begin info of an imageless framebuffer with replaced views. Chains with a structure we do not know are left alone. */
+struct PassInfo { VkRenderPassBeginInfo bi; VkRenderPassAttachmentBeginInfo at; VkDeviceGroupRenderPassBeginInfo dg; VkRenderPassSampleLocationsBeginInfoEXT sl; std::vector<VkImageView> v; };
+static const VkRenderPassBeginInfo *twinPass(Dev *d, const VkRenderPassBeginInfo *bi, PassInfo &p) {
+  if (!bi->pNext || !d->nOther.load(std::memory_order_acquire)) return bi;
+  p.bi = *bi; const void **tail = &p.bi.pNext; bool hit = false;
+  for (auto *b = (const VkBaseInStructure *)bi->pNext; b; b = b->pNext) {
+#define COPY(m, T) { p.m = *(const T *)b; *tail = &p.m; tail = &p.m.pNext; }
+    if (b->sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) { COPY(at, VkRenderPassAttachmentBeginInfo) if (twinViews(d, p.at.attachmentCount, p.at.pAttachments, p.v)) { p.at.pAttachments = p.v.data(); hit = true; } }
+    else if (b->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_RENDER_PASS_BEGIN_INFO) COPY(dg, VkDeviceGroupRenderPassBeginInfo)
+    else if (b->sType == VK_STRUCTURE_TYPE_RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT) COPY(sl, VkRenderPassSampleLocationsBeginInfoEXT)
+    else return bi;
+#undef COPY
+  }
+  return hit ? &p.bi : bi; }
+static const VkRenderingInfo *twinRendering(Dev *d, const VkRenderingInfo *r, VkRenderingInfo &o, std::vector<VkRenderingAttachmentInfo> &at) {
+  if (!d->nOther.load(std::memory_order_acquire)) return r;
+  bool res = false, hit = false; for (uint32_t k = 0; k < r->colorAttachmentCount; k++) res |= r->pColorAttachments[k].resolveMode && r->pColorAttachments[k].resolveImageView && r->pColorAttachments[k].imageView;
+  if (!res) return r;
+  at.assign(r->pColorAttachments, r->pColorAttachments + r->colorAttachmentCount); Lock l(d->mu);
+  for (auto &a : at) if (a.resolveMode && a.resolveImageView && a.imageView) { VkImageView x = twinView(d, a.imageView), y = twinView(d, a.resolveImageView); hit |= x != a.imageView || y != a.resolveImageView; a.imageView = x; a.resolveImageView = y; }
+  if (!hit) return r;
+  o = *r; o.pColorAttachments = at.data(); return &o; }
 
 /* ---- wrapped functions ---- */
 #define W(r, n) static VKAPI_ATTR r VKAPI_CALL w##n
 #define A const VkAllocationCallbacks *ac
-W(VkResult, CreateImage)(VkDevice h, const VkImageCreateInfo *ci, A, VkImage *o) { Dev *d = dev(h); VkResult r = d->CreateImage(h, ci, ac, o); if (r == VK_SUCCESS) { Lock l(d->mu); d->imgs[*o] = {ci->format, ci->samples, ci->tiling == VK_IMAGE_TILING_LINEAR, !(ci->flags & (VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)), false, VK_NULL_HANDLE, 0, 0}; } return r; }
-W(void, DestroyImage)(VkDevice h, VkImage i, A) { Dev *d = dev(h); { Lock l(d->mu); auto it = d->imgs.find(i); if (it != d->imgs.end()) { if (it->second.risk) d->riskImg--; auto m = d->mems.find(it->second.mem); if (m != d->mems.end()) drop(m->second.imgs, i); d->imgs.erase(it); } } d->DestroyImage(h, i, ac); }
+W(VkResult, CreateImage)(VkDevice h, const VkImageCreateInfo *ci, A, VkImage *o) { Dev *d = dev(h); VkResult r = d->CreateImage(h, ci, ac, o); if (r == VK_SUCCESS) { Lock l(d->mu); d->imgs[*o] = {ci->format, ci->samples, ci->tiling == VK_IMAGE_TILING_LINEAR, !(ci->flags & (VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)), false, VK_NULL_HANDLE, 0, 0, likeOf(ci)}; } return r; }
+W(void, DestroyImage)(VkDevice h, VkImage i, A) { Dev *d = dev(h); std::unique_ptr<Like> like; { Lock l(d->mu); auto it = d->imgs.find(i); if (it != d->imgs.end()) { if (it->second.risk) d->riskImg--; auto m = d->mems.find(it->second.mem); if (m != d->mems.end()) drop(m->second.imgs, i); like = std::move(it->second.like); d->imgs.erase(it); } } if (like) for (auto &t : like->twins) if (t.second) d->DestroyImage(h, t.second, nullptr); d->DestroyImage(h, i, ac); }
 W(VkResult, CreateBuffer)(VkDevice h, const VkBufferCreateInfo *ci, A, VkBuffer *o) { Dev *d = dev(h); VkResult r = d->CreateBuffer(h, ci, ac, o); if (r == VK_SUCCESS && optBuf && !(ci->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) { Lock l(d->mu); d->bufs[*o] = {ci->size, false, VK_NULL_HANDLE, 0, 0}; } return r; }
 W(void, DestroyBuffer)(VkDevice h, VkBuffer b, A) { Dev *d = dev(h); { Lock l(d->mu); auto it = d->bufs.find(b); if (it != d->bufs.end()) { if (it->second.risk) d->riskBuf--; auto m = d->mems.find(it->second.mem); if (m != d->mems.end()) drop(m->second.bufs, b); d->bufs.erase(it); } } d->DestroyBuffer(h, b, ac); }
 W(void, FreeMemory)(VkDevice h, VkDeviceMemory m, A) { Dev *d = dev(h); { Lock l(d->mu); if (d->nHost) { d->host.erase(m); d->nHost = (int)d->host.size(); } auto it = d->mems.find(m); if (it != d->mems.end()) { for (VkImage i : it->second.imgs) d->imgs[i].mem = VK_NULL_HANDLE; for (VkBuffer b : it->second.bufs) d->bufs[b].mem = VK_NULL_HANDLE; d->mems.erase(it); } } d->FreeMemory(h, m, ac); }
@@ -189,8 +259,15 @@ W(VkResult, BindImageMemory)(VkDevice h, VkImage i, VkDeviceMemory m, VkDeviceSi
 W(VkResult, BindImageMemory2)(VkDevice h, uint32_t n, const VkBindImageMemoryInfo *b) { Dev *d = dev(h); VkResult r = d->BindImageMemory2(h, n, b); if (r == VK_SUCCESS) for (uint32_t k = 0; k < n; k++) bindImg(d, b[k].image, b[k].memory, b[k].memoryOffset); return r; }
 W(VkResult, BindBufferMemory)(VkDevice h, VkBuffer b, VkDeviceMemory m, VkDeviceSize o) { Dev *d = dev(h); VkResult r = d->BindBufferMemory(h, b, m, o); if (r == VK_SUCCESS) bindBuf(d, b, m, o); return r; }
 W(VkResult, BindBufferMemory2)(VkDevice h, uint32_t n, const VkBindBufferMemoryInfo *b) { Dev *d = dev(h); VkResult r = d->BindBufferMemory2(h, n, b); if (r == VK_SUCCESS) for (uint32_t k = 0; k < n; k++) bindBuf(d, b[k].buffer, b[k].memory, b[k].memoryOffset); return r; }
-W(VkResult, CreateImageView)(VkDevice h, const VkImageViewCreateInfo *ci, A, VkImageView *o) { Dev *d = dev(h); VkResult r = d->CreateImageView(h, ci, ac, o); if (r == VK_SUCCESS) { Lock l(d->mu); d->views[*o] = ci->image; } return r; }
-W(void, DestroyImageView)(VkDevice h, VkImageView v, A) { Dev *d = dev(h); { Lock l(d->mu); d->views.erase(v); } d->DestroyImageView(h, v, ac); }
+W(VkResult, CreateImageView)(VkDevice h, const VkImageViewCreateInfo *ci, A, VkImageView *o) {
+  Dev *d = dev(h); VkResult r = d->CreateImageView(h, ci, ac, o); if (r != VK_SUCCESS) return r;
+  View v = {}; v.img = ci->image; Lock l(d->mu); auto im = d->imgs.find(ci->image);
+  if (im != d->imgs.end() && im->second.like && ci->format != im->second.fmt && ci->subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+    bool ok = true;
+    for (auto *b = (const VkBaseInStructure *)ci->pNext; b; b = b->pNext) if (b->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) v.usage = ((const VkImageViewUsageCreateInfo *)b)->usage; else ok = false;
+    if (ok && (!v.usage || (v.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))) { v.ci.reset(new VkImageViewCreateInfo(*ci)); v.ci->pNext = nullptr; d->nOther++; } }
+  d->views[*o] = std::move(v); return r; }
+W(void, DestroyImageView)(VkDevice h, VkImageView v, A) { Dev *d = dev(h); VkImageView t = VK_NULL_HANDLE; { Lock l(d->mu); auto it = d->views.find(v); if (it != d->views.end()) { t = it->second.twin; if (it->second.ci) d->nOther--; d->views.erase(it); } } if (t) d->DestroyImageView(h, t, nullptr); d->DestroyImageView(h, v, ac); }
 static bool undefStencil(const void *p) { for (auto *b = (const VkBaseInStructure *)p; b; b = b->pNext) if (b->sType == VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT) return ((const VkAttachmentDescriptionStencilLayout *)b)->stencilInitialLayout == VK_IMAGE_LAYOUT_UNDEFINED; return false; }
 static bool undefStencil(const VkAttachmentDescription &) { return false; }
 static bool undefStencil(const VkAttachmentDescription2 &a) { return undefStencil(a.pNext); }
@@ -198,7 +275,9 @@ template <class CI> static void notePass(Dev *d, const CI *ci, VkRenderPass p) {
 W(VkResult, CreateRenderPass)(VkDevice h, const VkRenderPassCreateInfo *ci, A, VkRenderPass *o) { Dev *d = dev(h); VkResult r = d->CreateRenderPass(h, ci, ac, o); if (r == VK_SUCCESS) notePass(d, ci, *o); return r; }
 W(VkResult, CreateRenderPass2)(VkDevice h, const VkRenderPassCreateInfo2 *ci, A, VkRenderPass *o) { Dev *d = dev(h); VkResult r = d->CreateRenderPass2(h, ci, ac, o); if (r == VK_SUCCESS) notePass(d, ci, *o); return r; }
 W(void, DestroyRenderPass)(VkDevice h, VkRenderPass p, A) { Dev *d = dev(h); { Lock l(d->mu); d->passes.erase(p); } d->DestroyRenderPass(h, p, ac); }
-W(VkResult, CreateFramebuffer)(VkDevice h, const VkFramebufferCreateInfo *ci, A, VkFramebuffer *o) { Dev *d = dev(h); VkResult r = d->CreateFramebuffer(h, ci, ac, o); if (r == VK_SUCCESS) { Fb f; if (!(ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) && ci->attachmentCount) f.views.assign(ci->pAttachments, ci->pAttachments + ci->attachmentCount); Lock l(d->mu); d->fbs[*o] = std::move(f); } return r; }
+W(VkResult, CreateFramebuffer)(VkDevice h, const VkFramebufferCreateInfo *ci, A, VkFramebuffer *o) {
+  Dev *d = dev(h); VkFramebufferCreateInfo n = *ci; std::vector<VkImageView> tv; if (!(ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) && twinViews(d, ci->attachmentCount, ci->pAttachments, tv)) n.pAttachments = tv.data();
+  VkResult r = d->CreateFramebuffer(h, &n, ac, o); if (r == VK_SUCCESS) { Fb f; if (!(ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) && ci->attachmentCount) f.views.assign(ci->pAttachments, ci->pAttachments + ci->attachmentCount); Lock l(d->mu); d->fbs[*o] = std::move(f); } return r; }
 W(void, DestroyFramebuffer)(VkDevice h, VkFramebuffer f, A) { Dev *d = dev(h); { Lock l(d->mu); d->fbs.erase(f); } d->DestroyFramebuffer(h, f, ac); }
 W(VkResult, BeginCommandBuffer)(VkCommandBuffer c, const VkCommandBufferBeginInfo *bi) {
   Dev *d = dev(c); bool k = risky(d);
@@ -210,11 +289,11 @@ W(void, CmdPipelineBarrier)(C, VkPipelineStageFlags s, VkPipelineStageFlags t, V
 W(void, CmdPipelineBarrier2)(C, const VkDependencyInfo *p) { Dev *d = dev(c); barrier(d, c, p->memoryBarrierCount, p->bufferMemoryBarrierCount, p->pBufferMemoryBarriers, p->imageMemoryBarrierCount, p->pImageMemoryBarriers); d->CmdPipelineBarrier2(c, p); }
 W(void, CmdWaitEvents)(C, uint32_t n, const VkEvent *e, VkPipelineStageFlags s, VkPipelineStageFlags t, uint32_t nm, const VkMemoryBarrier *m, uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *i) { Dev *d = dev(c); barrier(d, c, nm, nb, b, ni, i); d->CmdWaitEvents(c, n, e, s, t, nm, m, nb, b, ni, i); }
 W(void, CmdWaitEvents2)(C, uint32_t n, const VkEvent *e, const VkDependencyInfo *p) { Dev *d = dev(c); for (uint32_t k = 0; k < n; k++) barrier(d, c, p[k].memoryBarrierCount, p[k].bufferMemoryBarrierCount, p[k].pBufferMemoryBarriers, p[k].imageMemoryBarrierCount, p[k].pImageMemoryBarriers); d->CmdWaitEvents2(c, n, e, p); }
-W(void, CmdBeginRenderPass)(C, const VkRenderPassBeginInfo *b, VkSubpassContents s) { Dev *d = dev(c); beginPass(d, c, b); pass(d, c, true); d->CmdBeginRenderPass(c, b, s); }
-W(void, CmdBeginRenderPass2)(C, const VkRenderPassBeginInfo *b, const VkSubpassBeginInfo *s) { Dev *d = dev(c); beginPass(d, c, b); pass(d, c, true); d->CmdBeginRenderPass2(c, b, s); }
+W(void, CmdBeginRenderPass)(C, const VkRenderPassBeginInfo *b, VkSubpassContents s) { Dev *d = dev(c); beginPass(d, c, b); pass(d, c, true); PassInfo p; d->CmdBeginRenderPass(c, twinPass(d, b, p), s); }
+W(void, CmdBeginRenderPass2)(C, const VkRenderPassBeginInfo *b, const VkSubpassBeginInfo *s) { Dev *d = dev(c); beginPass(d, c, b); pass(d, c, true); PassInfo p; d->CmdBeginRenderPass2(c, twinPass(d, b, p), s); }
 W(void, CmdEndRenderPass)(C) { Dev *d = dev(c); d->CmdEndRenderPass(c); pass(d, c, false); }
 W(void, CmdEndRenderPass2)(C, const VkSubpassEndInfo *e) { Dev *d = dev(c); d->CmdEndRenderPass2(c, e); pass(d, c, false); }
-W(void, CmdBeginRendering)(C, const VkRenderingInfo *r) { Dev *d = dev(c); pass(d, c, true); d->CmdBeginRendering(c, r); }
+W(void, CmdBeginRendering)(C, const VkRenderingInfo *r) { Dev *d = dev(c); pass(d, c, true); VkRenderingInfo n; std::vector<VkRenderingAttachmentInfo> at; d->CmdBeginRendering(c, twinRendering(d, r, n, at)); }
 W(void, CmdEndRendering)(C) { Dev *d = dev(c); d->CmdEndRendering(c); pass(d, c, false); }
 W(void, CmdDispatch)(C, uint32_t x, uint32_t y, uint32_t z) { Dev *d = dev(c); work(d, c, true); d->CmdDispatch(c, x, y, z); }
 W(void, CmdDispatchIndirect)(C, VkBuffer b, VkDeviceSize o) { Dev *d = dev(c); work(d, c, true); d->CmdDispatchIndirect(c, b, o); }
@@ -240,7 +319,7 @@ W(void, CmdExecuteCommands)(C, uint32_t n, const VkCommandBuffer *b) { Dev *d = 
 W(void, DestroyDevice)(VkDevice h, A) {
   if (!h) return;
   Dev *d = dev(h);
-  if (optStats) fprintf(stderr, "aliasfix: risky images %ld, risky buffers %ld (peak), fills: %ld before an image, %ld before a buffer%s\n", d->peakImg, d->peakBuf, d->nImg.load(), d->nBuf.load(), optNoFill ? " (disabled)" : "");
+  if (optStats) fprintf(stderr, "aliasfix: risky images %ld, risky buffers %ld (peak), fills: %ld before an image, %ld before a buffer%s; second images for resolves: %ld\n", d->peakImg, d->peakBuf, d->nImg.load(), d->nBuf.load(), optNoFill ? " (disabled)" : "", d->nTwin);
   if (d->fill) { d->DestroyBuffer(h, d->fill, nullptr); d->FreeMemory(h, d->fillMem, nullptr); }
   for (auto &a : devs) if (a.load() == d) a = nullptr;
   if (d->nvmap >= 0) close(d->nvmap);

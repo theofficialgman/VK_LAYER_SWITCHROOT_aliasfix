@@ -18,3 +18,9 @@ images, fresh start 6: wrong 0 in 0 pairs, gap 23.8 us | aliasfix: risky images 
 Device group repair (2026-12-28), Ubuntu's loader 1.3.275, the 12 device group tests of the Vulkan CTS 1.3.6.1:
 before: 5 to 7 of 12 pass, the rest crash (2 runs); with the repair: 12 of 12 (5 runs); loaders without the bug: 12 of 12
 All rows above repeated with it: 0 wrong except "control". CTS 1% sample: 9677 pass, 10137 not supported, 0 fail, 0 crash
+
+Resolves through views of another format (2026-12-28), resolve.c: 10 of 13 wrong without the fix, 0 of 13 with it, for 11 combinations of
+framebuffer / dynamic rendering / imageless, dedicated memory, mip level and layer, and one or two passes
+Vulkan CTS 1.4.7.2, image.mutable: all 635 failures now pass, 9368 pass, 1278 not supported, 0 fail
+CTS render pass, resolve, imageless and memory binding tests, 44403: every result as before (20856 pass, 6 fail with and without the layer)
+1920x1080 4x clear, draw and resolve: GPU 3.72 ms with and without the fix; CPU 21 -> 25 us per dynamic rendering pass that needs it
