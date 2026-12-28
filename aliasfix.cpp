@@ -21,6 +21,8 @@
  * type for it all the same, and its vkFlush/vkInvalidateMappedMemoryRanges do nothing for such imports. The layer offers only the types that
  * are not coherent and does the cache maintenance in those two functions. (nvmap cleans the cache once, at the import.)
  *
+ * It also repairs the physical device list of a device group, which Vulkan loaders before 1.3.277 can pass on wrongly when a layer is active.
+ *
  * Environment: ALIASFIX_BUFFERS=0 ignore buffers; ALIASFIX_KB=n fill size (256); ALIASFIX_STATS=1 print counts at device destruction;
  *              ALIASFIX_DISABLE_FILL=1 detect but do not fill; ALIASFIX_ANY=1 also run on other GPUs (for testing).
  *
@@ -298,7 +300,14 @@ struct Pass { void *key; PFN_vkGetDeviceProcAddr gdpa; }; static std::vector<Pas
 W(VkResult, CreateDevice)(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, A, VkDevice *o) {
   auto *l = link<VkLayerDeviceCreateInfo>(ci->pNext, VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO); if (!l) return VK_ERROR_INITIALIZATION_FAILED;
   PFN_vkGetInstanceProcAddr g = l->u.pLayerInfo->pfnNextGetInstanceProcAddr; PFN_vkGetDeviceProcAddr gd = l->u.pLayerInfo->pfnNextGetDeviceProcAddr; l->u.pLayerInfo = l->u.pLayerInfo->pNext;
-  VkInstance in = inst(pd).h; VkResult r = ((PFN_vkCreateDevice)g(in, "vkCreateDevice"))(pd, ci, ac, o); if (r != VK_SUCCESS) return r;
+  /* Loaders before 1.3.277 (Ubuntu 24.04 has 1.3.275) can hand a device group's list down with the program's own handles in it, which crashes
+   * the driver. The list must contain pd, so a list of one is pd. */
+  VkDeviceGroupDeviceCreateInfo grp; VkBaseOutStructure *prev = nullptr, *old = nullptr;
+  for (auto *p = (VkBaseOutStructure *)ci; p->pNext; p = p->pNext) if (p->pNext->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO) {
+    grp = *(VkDeviceGroupDeviceCreateInfo *)p->pNext;
+    if (grp.physicalDeviceCount == 1 && grp.pPhysicalDevices && *grp.pPhysicalDevices != pd) { prev = p; old = p->pNext; grp.pPhysicalDevices = &pd; p->pNext = (VkBaseOutStructure *)&grp; }
+    break; }
+  VkInstance in = inst(pd).h; VkResult r = ((PFN_vkCreateDevice)g(in, "vkCreateDevice"))(pd, ci, ac, o); if (prev) prev->pNext = old; if (r != VK_SUCCESS) return r;
   VkPhysicalDeviceProperties pp; ((PFN_vkGetPhysicalDeviceProperties)g(in, "vkGetPhysicalDeviceProperties"))(pd, &pp);
   bool on = optAny || (pp.vendorID == 0x10de && pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
   std::atomic<Dev *> *slot = nullptr; Lock k(gMu); void *key = keyOf(*o);

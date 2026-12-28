@@ -14,3 +14,7 @@ images, fresh start 3: wrong 0 in 0 pairs, gap 23.0 us | aliasfix: risky images 
 images, fresh start 4: wrong 0 in 0 pairs, gap 22.8 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer
 images, fresh start 5: wrong 0 in 0 pairs, gap 23.8 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer
 images, fresh start 6: wrong 0 in 0 pairs, gap 23.8 us | aliasfix: risky images 12, risky buffers 0 (peak), fills: 264 before an image, 0 before a buffer
+
+Device group repair (2026-12-28), Ubuntu's loader 1.3.275, the 12 device group tests of the Vulkan CTS 1.3.6.1:
+before: 5 to 7 of 12 pass, the rest crash (2 runs); with the repair: 12 of 12 (5 runs); loaders without the bug: 12 of 12
+All rows above repeated with it: 0 wrong except "control". CTS 1% sample: 9677 pass, 10137 not supported, 0 fail, 0 crash
