@@ -14,6 +14,13 @@
  * The layer also turns off r35's clear of every image whose old contents are discarded (driver option __GL_0xbc1a2e=0), which costs speed.
  * An existing __GL_0xbc1a2e value is respected; ALIASFIX_WIPE=1 leaves the driver default.
  *
+ * It also answers vkGetMemoryFdPropertiesKHR for dma-bufs. r36's driver uses the fd number as one of its own object handles, so it fails for
+ * the numbers nvmap gives out on this kernel (1024 and up) and describes an unrelated object for low ones.
+ *
+ * VK_EXT_external_memory_host: the CPU caches a program's own memory and this GPU cannot see that cache. The driver offers a coherent memory
+ * type for it all the same, and its vkFlush/vkInvalidateMappedMemoryRanges do nothing for such imports. The layer offers only the types that
+ * are not coherent and does the cache maintenance in those two functions. (nvmap cleans the cache once, at the import.)
+ *
  * Environment: ALIASFIX_BUFFERS=0 ignore buffers; ALIASFIX_KB=n fill size (256); ALIASFIX_STATS=1 print counts at device destruction;
  *              ALIASFIX_DISABLE_FILL=1 detect but do not fill; ALIASFIX_ANY=1 also run on other GPUs (for testing).
  *
@@ -29,6 +36,11 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include <cerrno>
+#include <map>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 #define EXPORT extern "C" __attribute__((visibility("default")))
 #define NAME "VK_LAYER_SWITCHROOT_aliasfix"
 typedef std::lock_guard<std::mutex> Lock;
@@ -53,8 +65,11 @@ struct Cmd { bool any = true, img = true, pass = false; };
 struct Dev {
   void *key; VkDevice h; PFN_vkGetDeviceProcAddr gdpa; VkPhysicalDeviceMemoryProperties mp;
 #define P(n) PFN_vk##n n;
-  FUNCS(P, P) P(GetImageMemoryRequirements) P(GetBufferMemoryRequirements) P(AllocateMemory)
+  FUNCS(P, P) P(GetImageMemoryRequirements) P(GetBufferMemoryRequirements) P(AllocateMemory) P(GetMemoryFdPropertiesKHR) \
+  P(GetMemoryHostPointerPropertiesEXT) P(FlushMappedMemoryRanges) P(InvalidateMappedMemoryRanges)
 #undef P
+  std::map<VkDeviceMemory, std::pair<char *, VkDeviceSize>> host; std::atomic<int> nHost{0}; /* memory imported from a pointer; under mu */
+  int nvmap = -1; /* /dev/nvmap, only open if the device can import fds */
   std::mutex mu; /* protects everything below except the atomics */
   std::unordered_map<VkImage, Img> imgs; std::unordered_map<VkBuffer, Buf> bufs; std::unordered_map<VkDeviceMemory, Mem> mems;
   std::unordered_map<VkImageView, VkImage> views; std::unordered_map<VkRenderPass, std::vector<uint32_t>> passes;
@@ -167,7 +182,7 @@ W(VkResult, CreateImage)(VkDevice h, const VkImageCreateInfo *ci, A, VkImage *o)
 W(void, DestroyImage)(VkDevice h, VkImage i, A) { Dev *d = dev(h); { Lock l(d->mu); auto it = d->imgs.find(i); if (it != d->imgs.end()) { if (it->second.risk) d->riskImg--; auto m = d->mems.find(it->second.mem); if (m != d->mems.end()) drop(m->second.imgs, i); d->imgs.erase(it); } } d->DestroyImage(h, i, ac); }
 W(VkResult, CreateBuffer)(VkDevice h, const VkBufferCreateInfo *ci, A, VkBuffer *o) { Dev *d = dev(h); VkResult r = d->CreateBuffer(h, ci, ac, o); if (r == VK_SUCCESS && optBuf && !(ci->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) { Lock l(d->mu); d->bufs[*o] = {ci->size, false, VK_NULL_HANDLE, 0, 0}; } return r; }
 W(void, DestroyBuffer)(VkDevice h, VkBuffer b, A) { Dev *d = dev(h); { Lock l(d->mu); auto it = d->bufs.find(b); if (it != d->bufs.end()) { if (it->second.risk) d->riskBuf--; auto m = d->mems.find(it->second.mem); if (m != d->mems.end()) drop(m->second.bufs, b); d->bufs.erase(it); } } d->DestroyBuffer(h, b, ac); }
-W(void, FreeMemory)(VkDevice h, VkDeviceMemory m, A) { Dev *d = dev(h); { Lock l(d->mu); auto it = d->mems.find(m); if (it != d->mems.end()) { for (VkImage i : it->second.imgs) d->imgs[i].mem = VK_NULL_HANDLE; for (VkBuffer b : it->second.bufs) d->bufs[b].mem = VK_NULL_HANDLE; d->mems.erase(it); } } d->FreeMemory(h, m, ac); }
+W(void, FreeMemory)(VkDevice h, VkDeviceMemory m, A) { Dev *d = dev(h); { Lock l(d->mu); if (d->nHost) { d->host.erase(m); d->nHost = (int)d->host.size(); } auto it = d->mems.find(m); if (it != d->mems.end()) { for (VkImage i : it->second.imgs) d->imgs[i].mem = VK_NULL_HANDLE; for (VkBuffer b : it->second.bufs) d->bufs[b].mem = VK_NULL_HANDLE; d->mems.erase(it); } } d->FreeMemory(h, m, ac); }
 W(VkResult, BindImageMemory)(VkDevice h, VkImage i, VkDeviceMemory m, VkDeviceSize o) { Dev *d = dev(h); VkResult r = d->BindImageMemory(h, i, m, o); if (r == VK_SUCCESS) bindImg(d, i, m, o); return r; }
 W(VkResult, BindImageMemory2)(VkDevice h, uint32_t n, const VkBindImageMemoryInfo *b) { Dev *d = dev(h); VkResult r = d->BindImageMemory2(h, n, b); if (r == VK_SUCCESS) for (uint32_t k = 0; k < n; k++) bindImg(d, b[k].image, b[k].memory, b[k].memoryOffset); return r; }
 W(VkResult, BindBufferMemory)(VkDevice h, VkBuffer b, VkDeviceMemory m, VkDeviceSize o) { Dev *d = dev(h); VkResult r = d->BindBufferMemory(h, b, m, o); if (r == VK_SUCCESS) bindBuf(d, b, m, o); return r; }
@@ -226,7 +241,46 @@ W(void, DestroyDevice)(VkDevice h, A) {
   if (optStats) fprintf(stderr, "aliasfix: risky images %ld, risky buffers %ld (peak), fills: %ld before an image, %ld before a buffer%s\n", d->peakImg, d->peakBuf, d->nImg.load(), d->nBuf.load(), optNoFill ? " (disabled)" : "");
   if (d->fill) { d->DestroyBuffer(h, d->fill, nullptr); d->FreeMemory(h, d->fillMem, nullptr); }
   for (auto &a : devs) if (a.load() == d) a = nullptr;
+  if (d->nvmap >= 0) close(d->nvmap);
   d->DestroyDevice(h, ac); delete d; }
+
+/* ---- dma-buf properties ---- */
+struct NvmapParams { uint8_t contig; uint32_t import_id, handle, heap_number, access_flags; uint64_t heap, align, coherency, size; }; /* struct nvmap_handle_parameters */
+static_assert(sizeof(NvmapParams) == 56, "must match the kernel");
+#define NVMAP_PARAMETERS _IOR('N', 27, NvmapParams)
+static VKAPI_ATTR VkResult VKAPI_CALL wGetMemoryFdPropertiesKHR(VkDevice h, VkExternalMemoryHandleTypeFlagBits type, int fd, VkMemoryFdPropertiesKHR *o) {
+  Dev *d = dev(h); if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) return d->GetMemoryFdPropertiesKHR(h, type, fd, o);
+  NvmapParams p = {}; p.handle = (uint32_t)fd; int r; o->memoryTypeBits = 0;
+  do r = d->nvmap < 0 ? -1 : ioctl(d->nvmap, NVMAP_PARAMETERS, &p); while (r < 0 && d->nvmap >= 0 && errno == EINTR);
+  if (r < 0) return d->nvmap >= 0 && errno == ENODEV ? VK_ERROR_INVALID_EXTERNAL_HANDLE : VK_ERROR_UNKNOWN; /* ENODEV: not an nvmap buffer, the driver cannot import it */
+  bool cached = (p.coherency & 3) >= 2; /* 0 uncached, 1 write-combined, 2 inner cacheable, 3 cacheable: stays so after an import, so not coherent */
+  for (uint32_t i = 0; i < d->mp.memoryTypeCount; i++) { VkMemoryPropertyFlags f = d->mp.memoryTypes[i].propertyFlags;
+    if (!(f & VK_MEMORY_PROPERTY_PROTECTED_BIT) && !(cached && (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))) o->memoryTypeBits |= 1u << i; }
+  return VK_SUCCESS; }
+
+/* ---- memory imported from a host pointer ---- */
+/* Write the CPU's cached copy of a range to memory and drop it. Serves both directions: user space has no "drop only" instruction. */
+static void cleanCache(char *p, VkDeviceSize n) {
+#ifdef __aarch64__
+  uint64_t ctr; __asm__("mrs %0, ctr_el0" : "=r"(ctr)); uintptr_t line = 4u << (ctr >> 16 & 15), a = (uintptr_t)p & ~(line - 1), e = (uintptr_t)p + n;
+  __asm__ volatile("dsb ish" ::: "memory"); for (; a < e; a += line) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory"); __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+static VKAPI_ATTR VkResult VKAPI_CALL wGetMemoryHostPointerPropertiesEXT(VkDevice h, VkExternalMemoryHandleTypeFlagBits type, const void *p, VkMemoryHostPointerPropertiesEXT *o) {
+  Dev *d = dev(h); VkResult r = d->GetMemoryHostPointerPropertiesEXT(h, type, p, o); if (r) return r;
+  for (uint32_t i = 0; i < d->mp.memoryTypeCount; i++) if (d->mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) o->memoryTypeBits &= ~(1u << i);
+  return r; }
+static VKAPI_ATTR VkResult VKAPI_CALL wAllocateMemory(VkDevice h, const VkMemoryAllocateInfo *ai, A, VkDeviceMemory *m) {
+  Dev *d = dev(h); VkResult r = d->AllocateMemory(h, ai, ac, m); if (r) return r;
+  for (auto *b = (const VkBaseInStructure *)ai->pNext; b; b = b->pNext) if (b->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) { auto *i = (const VkImportMemoryHostPointerInfoEXT *)b;
+    if (!i->handleType || !i->pHostPointer) continue;
+    Lock l(d->mu); d->host[*m] = {(char *)i->pHostPointer, ai->allocationSize}; d->nHost = (int)d->host.size(); }
+  return r; }
+static void cleanRanges(Dev *d, uint32_t n, const VkMappedMemoryRange *r) { if (!d->nHost) return;
+  for (uint32_t i = 0; i < n; i++) { std::pair<char *, VkDeviceSize> m; { Lock l(d->mu); auto it = d->host.find(r[i].memory); if (it == d->host.end()) continue; m = it->second; }
+    if (r[i].offset < m.second) cleanCache(m.first + r[i].offset, std::min(r[i].size, m.second - r[i].offset)); } }
+static VKAPI_ATTR VkResult VKAPI_CALL wFlushMappedMemoryRanges(VkDevice h, uint32_t n, const VkMappedMemoryRange *r) { Dev *d = dev(h); cleanRanges(d, n, r); return d->FlushMappedMemoryRanges(h, n, r); }
+static VKAPI_ATTR VkResult VKAPI_CALL wInvalidateMappedMemoryRanges(VkDevice h, uint32_t n, const VkMappedMemoryRange *r) { Dev *d = dev(h); cleanRanges(d, n, r); return d->InvalidateMappedMemoryRanges(h, n, r); }
 
 /* ---- loader interface ---- */
 template <class T> static T *link(const void *p, VkStructureType t) { for (auto *b = (VkBaseOutStructure *)p; b; b = b->pNext) if (b->sType == t && ((T *)b)->function == VK_LAYER_LINK_INFO) return (T *)b; return nullptr; }
@@ -255,9 +309,11 @@ W(VkResult, CreateDevice)(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, A, 
   ((PFN_vkGetPhysicalDeviceMemoryProperties)g(in, "vkGetPhysicalDeviceMemoryProperties"))(pd, &d->mp);
 #define X(n) d->n = (PFN_vk##n)gd(*o, "vk" #n);
 #define K(n) X(n) if (!d->n) d->n = (PFN_vk##n)gd(*o, "vk" #n "KHR");
-  FUNCS(X, K) X(GetImageMemoryRequirements) X(GetBufferMemoryRequirements) X(AllocateMemory)
+  FUNCS(X, K) X(GetImageMemoryRequirements) X(GetBufferMemoryRequirements) X(AllocateMemory) X(GetMemoryFdPropertiesKHR) \
+  X(GetMemoryHostPointerPropertiesEXT) X(FlushMappedMemoryRanges) X(InvalidateMappedMemoryRanges)
 #undef X
 #undef K
+  for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) if (!optAny && !strcmp(ci->ppEnabledExtensionNames[i], "VK_KHR_external_memory_fd")) { d->nvmap = open("/dev/nvmap", O_RDWR | O_CLOEXEC); break; } /* now: the program may enter a sandbox later */
   slot->store(d, std::memory_order_release); return r; }
 static PFN_vkVoidFunction wrapper(const char *n) {
 #define X(f) if (!strcmp(n, "vk" #f)) return (PFN_vkVoidFunction)w##f;
@@ -265,6 +321,9 @@ static PFN_vkVoidFunction wrapper(const char *n) {
   FUNCS(X, K)
 #undef X
 #undef K
+#define X(f) if (!strcmp(n, "vk" #f)) return (PFN_vkVoidFunction)w##f;
+  if (!optAny) { X(GetMemoryFdPropertiesKHR) X(GetMemoryHostPointerPropertiesEXT) X(AllocateMemory) X(FlushMappedMemoryRanges) X(InvalidateMappedMemoryRanges) }
+#undef X
   return nullptr; }
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL aliasfix_GetDeviceProcAddr(VkDevice h, const char *n) {
   if (!strcmp(n, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)aliasfix_GetDeviceProcAddr;
