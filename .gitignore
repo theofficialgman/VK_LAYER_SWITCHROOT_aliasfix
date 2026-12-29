@@ -1,0 +1,7 @@
+*.so
+*.spv
+/tests/alias4
+/tests/alias4s
+/tests/fdprops
+/tests/hostmem
+/tests/resolve

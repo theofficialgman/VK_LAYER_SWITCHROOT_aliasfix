@@ -3,7 +3,7 @@
  * Copyright (C) 2026 theofficialgman
  */
 /* resolve.c: 4x multisample resolves through views whose format differs from the image's; aliasfix must give 0 wrong.
- *   glslangValidator -V resolve.vert -o vert.spv; glslangValidator -V resolve.frag -o frag.spv; gcc -O1 resolve.c -o resolve -lvulkan
+ * Build with "make tests". Run it in this folder, it needs vert.spv and frag.spv.
  *   ./resolve [dyn|imageless] [ded] [sub] [split] [bench]
  * Half of each pixel's samples are (1, .25, 0, 1), the rest 0. Prints the bytes in the resolved image; only the view's format may matter.
  * dyn: dynamic rendering. imageless: imageless framebuffer. Otherwise an ordinary framebuffer.
