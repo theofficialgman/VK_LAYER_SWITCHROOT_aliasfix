@@ -23,6 +23,6 @@ t "image then buffer" alias4 6 BUF=1
 t "buffer then image" alias4 6 BUF=2
 for i in 1 2 3 4 5 6; do t "images, fresh start $i" alias4 1 ALIASFIX_BUFFERS=0; done
 o(){ local r; r=$("$@" 2>/dev/null | tail -1); echo "$*: $r"; [[ $r = *"0 wrong" || $r = "0 of "* || $r = "no "* ]] || bad=$((bad+1)); } # "no ...": the driver lacks the extension
-o ./fdprops; o ./hostmem
+o ./fdprops; o ./hostmem; o ./placed
 for a in "" ded sub split "ded sub" imageless "imageless sub" dyn "dyn ded" "dyn sub" "dyn split"; do o ./resolve $a; done
 echo "$bad rows with errors"; [ $bad = 0 ]

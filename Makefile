@@ -30,7 +30,7 @@ endif
 
 TARGET := libVkLayer_aliasfix.so
 JSON   := VkLayer_aliasfix.json
-TESTS  := $(addprefix tests/,alias4 alias4s fdprops hostmem resolve vert.spv frag.spv)
+TESTS  := $(addprefix tests/,alias4 alias4s fdprops hostmem placed resolve vert.spv frag.spv)
 INC    := $(if $(VULKAN_HEADERS),-I$(VULKAN_HEADERS))
 
 CXXFLAGS ?= -O2 -Wall -Wno-unused-parameter -Wno-missing-field-initializers
@@ -48,7 +48,7 @@ $(TARGET): aliasfix.cpp
 tests: $(TESTS)
 
 tests/%: tests/%.c
-	$(CC) -O2 -w $(INC) $< -o $@ -l:libvulkan.so.1 -lm -ldl
+	$(CC) -O2 -w $(INC) $< -o $@ -l:libvulkan.so.1 -lm -ldl -pthread
 
 # alias4 with D32S8 in place of X8D24
 tests/alias4s: tests/alias4.c

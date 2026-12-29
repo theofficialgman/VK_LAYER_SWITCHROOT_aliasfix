@@ -7,6 +7,8 @@ It is made for L4T 36.5.2 (driver 540.5.0) and also tested with 35.7. It doesn't
 the program and the driver, with ordinary Vulkan calls, one driver option in the environment, and `/dev/nvmap` for questions about dma-bufs. So it
 needs no patched driver.
 
+It also adds [`VK_EXT_map_memory_placed`](#vk_ext_map_memory_placed), which Wine needs for 32-bit programs.
+
 ## What it corrects
 
 | Bug | Effect without the layer | What the layer does |
@@ -22,6 +24,18 @@ which Vulkan doesn't ask for. That took 23 us for a 1080p image on 35.7, and 2.3
 the driver starts. The wipe hides part of the stale data problem above, so don't switch it off without the layer.
 
 The layer costs nothing measurable in programs that need none of this.
+
+## VK_EXT_map_memory_placed
+
+With this extension a program chooses the address where memory is mapped. Wine uses it for 32-bit Windows programs on a 64-bit system, whose memory
+must be mapped below 4 GB. Without it Wine imports the program's own memory with `VK_EXT_external_memory_host`, but this GPU has no coherent memory of
+that kind. DXVK asks for coherent memory, so Wine prints "Not found compatible memory type" and the program stops with a failed `vkMapMemory`.
+
+- The layer offers the extension if the driver has `VK_KHR_map_memory2` and `VK_KHR_external_memory_fd`, as 36.5.2 has, and not the extension itself.
+- It has the features `memoryMapPlaced` and `memoryUnmapReserve`, not `memoryMapRangePlaced`: a placed map covers the whole allocation. Addresses
+  must be multiples of 4096.
+- On devices that enable the extension the layer maps all memory itself, except a program's own memory: it gets the allocation's dma-buf from the
+  driver and maps that. The memory is the same, as fast as through the driver's mapping, and coherent if its type is. Other devices are not affected.
 
 ## Install
 
@@ -45,6 +59,7 @@ files of the `switch-r36-fixes` package, which `make install` overwrites.
 | `ALIASFIX_WIPE=1` | Leaves the driver's wipe on. A `__GL_0xbc1a2e` that is already set is respected too |
 | `ALIASFIX_BUFFERS=0` | Ignores memory shared between images and buffers |
 | `ALIASFIX_RESOLVE=0` | Leaves multisample resolves alone |
+| `ALIASFIX_PLACED=0` | Doesn't offer `VK_EXT_map_memory_placed` |
 | `ALIASFIX_KB=n` | Size of the fill, 256 by default |
 | `ALIASFIX_STATS=1` | Prints what the layer did when the program closes its device |
 | `ALIASFIX_DISABLE_FILL=1` | Finds shared memory, but doesn't fill. For testing |
@@ -59,6 +74,7 @@ files of the `switch-r36-fixes` package, which `make install` overwrites.
   but discarding images is slow. Set `__GL_0xbc1a2e=0` for those programs, only with the layer on.
 - Programs that insist on coherent memory for `VK_EXT_external_memory_host` have to copy instead. FFmpeg before 9.1 treats this memory as coherent
   whatever the driver says, so it gets wrong pixels when it copies pictures between the CPU and the GPU through Vulkan.
+- `VK_EXT_map_memory_placed` was tested with `tests/placed`, which makes the same calls as Wine, not yet with Wine and a 32-bit game.
 - No real program that shares memory between images has been run with the layer yet. One that puts a buffer over a whole image heap could get many
   fills.
 
@@ -88,6 +104,7 @@ It tests the build in this folder, not the installed one.
 | `alias4` | Memory shared between images, and between images and buffers |
 | `fdprops` | `vkGetMemoryFdPropertiesKHR` for dma-bufs |
 | `hostmem` | `VK_EXT_external_memory_host` |
+| `placed` | `VK_EXT_map_memory_placed`: addresses, GPU copies both ways, reserved ranges, neighbouring pages, threads, leaks |
 | `resolve` | Multisample resolves through views of another format |
 
 [tests/results](tests/results) has results for 32.3.1, 35.7 and 36.5.2, made with an earlier version of `test.sh` at a fixed GPU clock of 768 MHz.
