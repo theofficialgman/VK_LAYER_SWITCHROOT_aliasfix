@@ -74,8 +74,8 @@ files of the `switch-r36-fixes` package, which `make install` overwrites.
   but discarding images is slow. Set `__GL_0xbc1a2e=0` for those programs, only with the layer on.
 - Programs that insist on coherent memory for `VK_EXT_external_memory_host` have to copy instead. FFmpeg before 9.1 treats this memory as coherent
   whatever the driver says, so it gets wrong pixels when it copies pictures between the CPU and the GPU through Vulkan.
-- `VK_EXT_map_memory_placed` was tested with `tests/placed`, and with small 32-bit Vulkan and Direct3D 11 programs in Wine 11.23 with DXVK 2.6.2
-  under Box64 (`BOX64_MMAP32=0`, because Box64 otherwise keeps mappings below 4 GB itself). It has not been tested with a game yet.
+- `VK_EXT_map_memory_placed` was tested with `tests/placed`, and with small 32-bit Vulkan and Direct3D 11 programs (DXVK 2.6.2) in Proton 11.0-3 for
+  arm64 with FEX, and in Wine 11.23 with Box64. Box64 keeps mappings below 4 GB itself, unless `BOX64_MMAP32=0`. It has not been tested with a game yet.
 - No real program that shares memory between images has been run with the layer yet. One that puts a buffer over a whole image heap could get many
   fills.
 
